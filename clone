@@ -1,0 +1,613 @@
+#!/bin/bash
+set -uo pipefail
+
+STATE_CLEANED_UP=0
+STATE_BOOT_MOUNTED=0
+STATE_ROOT_MOUNTED=0
+SCRIPT_COMPLETED=0
+LOG_FILE="/var/log/clone.log"
+LOG_READY=0
+HAD_WARNINGS=0
+PRELOG_WARNINGS=()
+LIST=""
+PATHS=""
+FIND_ERR=""
+
+# Terminal capabilities: stay safe over SSH, in logs, and on dumb terminals.
+# stdout and stderr are detected separately so redirected streams stay clean.
+CLR_EOL=""
+OUT_RESET="" OUT_BOLD="" OUT_RED="" OUT_GREEN="" OUT_YELLOW="" OUT_BLUE="" OUT_CYAN="" OUT_GREY=""
+ERR_RESET="" ERR_BOLD="" ERR_RED="" ERR_GREEN="" ERR_YELLOW="" ERR_BLUE="" ERR_CYAN="" ERR_GREY=""
+
+init_palette() {
+    local is_tty=$1 prefix=$2
+    local -n _reset=${prefix}_RESET
+    local -n _bold=${prefix}_BOLD
+    local -n _red=${prefix}_RED
+    local -n _green=${prefix}_GREEN
+    local -n _yellow=${prefix}_YELLOW
+    local -n _blue=${prefix}_BLUE
+    local -n _cyan=${prefix}_CYAN
+    local -n _grey=${prefix}_GREY
+
+    _reset="" _bold="" _red="" _green="" _yellow="" _blue="" _cyan="" _grey=""
+    (( is_tty )) || return 0
+    [[ ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]] || return 0
+
+    local have_colors=0 colors=""
+    if command -v tput >/dev/null 2>&1; then
+        colors=$(tput colors 2>/dev/null || echo 0)
+        [[ "$colors" =~ ^[0-9]+$ ]] && (( colors > 0 )) && have_colors=1
+    fi
+    if (( have_colors )); then
+        _reset=$(tput sgr0 2>/dev/null || true)
+        _bold=$(tput bold 2>/dev/null || true)
+        _red=$(tput setaf 1 2>/dev/null || true)
+        _green=$(tput setaf 2 2>/dev/null || true)
+        _yellow=$(tput setaf 3 2>/dev/null || true)
+        _blue=$(tput setaf 4 2>/dev/null || true)
+        _cyan=$(tput setaf 6 2>/dev/null || true)
+        _grey=$(tput setaf 8 2>/dev/null || true)
+    elif [[ ${TERM:-} == xterm* || ${TERM:-} == screen* || ${TERM:-} == tmux* ||
+            ${TERM:-} == rxvt*  || ${TERM:-} == ansi*  || ${TERM:-} == linux* ||
+            ${TERM:-} == alacritty* || ${TERM:-} == kitty* || ${TERM:-} == wezterm* ||
+            ${TERM:-} == konsole* || ${TERM:-} == st* || ${TERM:-} == foot* ]]; then
+        _reset=$'\e[0m'   _bold=$'\e[1m'
+        _red=$'\e[31m'    _green=$'\e[32m'  _yellow=$'\e[33m'
+        _blue=$'\e[34m'   _cyan=$'\e[36m'   _grey=$'\e[2;37m'
+    fi
+}
+
+OUT_TTY=0; [[ -t 1 ]] && OUT_TTY=1
+ERR_TTY=0; [[ -t 2 ]] && ERR_TTY=1
+init_palette "$OUT_TTY" OUT
+init_palette "$ERR_TTY" ERR
+
+C_STEP="${OUT_BOLD}${OUT_BLUE}"
+C_LABEL="${OUT_BOLD}${OUT_CYAN}"
+C_OK="${OUT_BOLD}${OUT_GREEN}"
+C_WARN="${OUT_BOLD}${OUT_YELLOW}"
+C_ERR="${OUT_BOLD}${OUT_RED}"
+E_OK="${ERR_BOLD}${ERR_GREEN}"
+E_WARN="${ERR_BOLD}${ERR_YELLOW}"
+E_ERR="${ERR_BOLD}${ERR_RED}"
+
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+    CLR_EOL=$(tput el 2>/dev/null || true)
+    [[ -z "$CLR_EOL" ]] && CLR_EOL=$'\r\033[K'
+fi
+
+log_plain() {
+    (( LOG_READY )) || return 0
+    [ -w "$LOG_FILE" ] || return 0
+    printf '%s\n' "$*" >> "$LOG_FILE"
+}
+step_msg() {
+    local n=$1 total=$2; shift 2
+    printf '%s[%s/%s]%s %s%s%s\n' \
+        "$C_STEP" "$n" "$total" "$OUT_RESET" "$OUT_BOLD" "$*" "$OUT_RESET"
+    log_plain "[$n/$total] $*"
+}
+ok_msg() {
+    printf '%s[+]%s %s\n' "$C_OK" "$OUT_RESET" "$*"
+    log_plain "[+] $*"
+}
+ok_err_msg() {
+    printf '%s[+]%s %s\n' "$E_OK" "$ERR_RESET" "$*" >&2
+    log_plain "[+] $*"
+}
+warn_msg() {
+    HAD_WARNINGS=1
+    printf '%s[!]%s %s\n' "$E_WARN" "$ERR_RESET" "$*" >&2
+    if (( LOG_READY )); then
+        log_plain "[!] $*"
+    else
+        PRELOG_WARNINGS+=("$*")
+    fi
+}
+err_msg() {
+    printf '%s[ERROR]%s %s\n' "$E_ERR" "$ERR_RESET" "$*" >&2
+    log_plain "[ERROR] $*"
+}
+summary_msg() {
+    local text=$1 color=${2:-}
+    (( LOG_READY )) && printf '%s\n' "$text" >> "$LOG_FILE"
+    if [ -n "$color" ]; then
+        printf '%s%s%s\n' "$color" "$text" "$OUT_RESET"
+    else
+        printf '%s\n' "$text"
+    fi
+}
+human_bytes() {
+    numfmt --to=iec "$1" 2>/dev/null || printf '%sB' "$1"
+}
+fmt_duration() {
+    local s=$1
+    if [ "$s" -ge 3600 ]; then
+        printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+    elif [ "$s" -ge 60 ]; then
+        printf '%dm%02ds' "$((s / 60))" "$((s % 60))"
+    else
+        printf '%ds' "$s"
+    fi
+}
+fit_text() {
+    local text=$1 max=$2
+    if [ "$max" -lt 4 ]; then
+        printf '%.*s' "$max" "$text"
+    elif [ "${#text}" -gt "$max" ]; then
+        printf '%s...' "${text:0:max-3}"
+    else
+        printf '%s' "$text"
+    fi
+}
+
+part_number() {
+    local dev=$1 name=""
+    if [ -n "$dev" ]; then
+        name=$(lsblk -no NAME "$dev" 2>/dev/null | head -n1)
+    fi
+    [ -n "$name" ] || name=${dev##*/}
+    if [[ "$name" =~ ([0-9]+)$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
+}
+
+dest_part_for() {
+    local num=$1
+    if [ -b "${DEST}p${num}" ]; then
+        printf '%s' "${DEST}p${num}"
+    else
+        printf '%s' "${DEST}${num}"
+    fi
+}
+
+split_mountpoints() {
+    lsblk -ln -o MOUNTPOINTS "$DEST" 2>/dev/null |
+        tr ',' '\n' |
+        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
+        grep -v '^$' || true
+}
+
+cleanup() {
+    [ "$STATE_CLEANED_UP" = "1" ] && return 0
+    STATE_CLEANED_UP=1
+    trap '' INT TERM HUP QUIT
+
+    local pids=()
+    mapfile -t pids < <(jobs -p 2>/dev/null)
+    if (( ${#pids[@]} > 0 )); then
+        kill -- "${pids[@]}" 2>/dev/null || true
+    fi
+
+    if [ "$SCRIPT_COMPLETED" -eq 0 ]; then
+        echo "" >&2
+        warn_msg "Clone aborted."
+    fi
+
+    if [ "$STATE_BOOT_MOUNTED" = "1" ]; then
+        [ "$SCRIPT_COMPLETED" -eq 0 ] && warn_msg "Unmounting boot partition..."
+        umount -l /mnt/clone/boot 2>/dev/null || true
+        STATE_BOOT_MOUNTED=0
+    fi
+    if [ "$STATE_ROOT_MOUNTED" = "1" ]; then
+        [ "$SCRIPT_COMPLETED" -eq 0 ] && warn_msg "Unmounting root partition..."
+        umount -l /mnt/clone 2>/dev/null || true
+        STATE_ROOT_MOUNTED=0
+    fi
+
+    [ -n "$LIST" ] && rm -f -- "$LIST"
+    [ -n "$PATHS" ] && rm -f -- "$PATHS"
+    [ -n "$FIND_ERR" ] && rm -f -- "$FIND_ERR"
+
+    if [ "$SCRIPT_COMPLETED" -eq 0 ]; then
+        ok_err_msg "Cleanup complete. Your system is safe."
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+DEST="${1:-}"
+[[ -n "$DEST" && "$DEST" != /dev/* && "$DEST" != -* ]] && DEST="/dev/$DEST"
+if [ "$DEST" = "-h" ] || [ "$DEST" = "--help" ] || [ -z "$DEST" ]; then
+    printf 'Usage: %ssudo clone /dev/sdX%s\n' "$OUT_BOLD" "$OUT_RESET"
+    SCRIPT_COMPLETED=1; exit 0
+fi
+[ "$EUID" -eq 0 ] || { err_msg "run this script with sudo"; SCRIPT_COMPLETED=1; exit 1; }
+[ -b "$DEST" ] || { err_msg "$DEST is not a block device"; SCRIPT_COMPLETED=1; exit 1; }
+DEST=$(readlink -f -- "$DEST")
+
+SRC_PART=$(findmnt -no SOURCE / 2>/dev/null | head -n1)
+SRC_PART=$(readlink -f -- "$SRC_PART")
+SRC_PK=$(lsblk -no PKNAME "$SRC_PART" 2>/dev/null | head -n1)
+if [ -n "$SRC_PK" ]; then SRC_DISK="/dev/$SRC_PK"; else SRC_DISK="$SRC_PART"; fi
+SRC_DISK=$(readlink -f -- "$SRC_DISK")
+[ -n "$SRC_DISK" ] || { err_msg "could not determine source disk"; SCRIPT_COMPLETED=1; exit 1; }
+
+SRC_BOOT_PART=$(findmnt -no SOURCE /boot 2>/dev/null | head -n1)
+SRC_BOOT_PART=$(readlink -f -- "$SRC_BOOT_PART")
+ROOT_NUM=$(part_number "$SRC_PART")
+BOOT_NUM=$(part_number "$SRC_BOOT_PART")
+if [ -z "$ROOT_NUM" ] || [ -z "$BOOT_NUM" ]; then
+    warn_msg "Could not determine source partition numbers; assuming boot=1, root=2"
+    BOOT_NUM=1
+    ROOT_NUM=2
+fi
+
+[ "$(lsblk -dno TYPE "$DEST" 2>/dev/null)" = "disk" ] || {
+    err_msg "$DEST is not a whole disk (use /dev/sdX or /dev/mmcblkX)"; SCRIPT_COMPLETED=1; exit 1
+}
+[ "$SRC_DISK" = "$DEST" ] && { err_msg "destination is source disk"; SCRIPT_COMPLETED=1; exit 1; }
+
+SRC_BYTES=$(blockdev --getsize64 "$SRC_DISK" 2>/dev/null) || {
+    err_msg "cannot read size of $SRC_DISK"; SCRIPT_COMPLETED=1; exit 1
+}
+DEST_BYTES=$(blockdev --getsize64 "$DEST" 2>/dev/null) || {
+    err_msg "cannot read size of $DEST"; SCRIPT_COMPLETED=1; exit 1
+}
+[[ "$SRC_BYTES" =~ ^[0-9]+$ && "$DEST_BYTES" =~ ^[0-9]+$ ]] || {
+    err_msg "could not determine device sizes"; SCRIPT_COMPLETED=1; exit 1
+}
+[ "$DEST_BYTES" -gt 0 ] || { err_msg "destination has no media"; SCRIPT_COMPLETED=1; exit 1; }
+HUMAN_SRC=$(human_bytes "$SRC_BYTES")
+HUMAN_DST=$(human_bytes "$DEST_BYTES")
+if [ "$DEST_BYTES" -lt "$SRC_BYTES" ]; then
+    warn_msg "Destination is smaller: $HUMAN_DST < $HUMAN_SRC. The clone may not fit."
+fi
+
+printf '  %sSource:%s %s  %s(%s)%s\n' \
+    "$C_LABEL" "$OUT_RESET" "$SRC_DISK" "$OUT_GREY" "$HUMAN_SRC" "$OUT_RESET"
+printf '  %sDest:  %s %s  %s(%s)%s\n' \
+    "$C_LABEL" "$OUT_RESET" "$DEST" "$OUT_GREY" "$HUMAN_DST" "$OUT_RESET"
+echo ""
+printf 'All data on %s%s%s will be %sERASED%s. Type %sy%s to proceed: ' \
+    "$OUT_CYAN" "$DEST" "$OUT_RESET" "$OUT_BOLD" "$OUT_RESET" "$C_OK" "$OUT_RESET"
+ans=""
+read -r ans || true
+[ "${ans,,}" = "y" ] || { warn_msg "Aborted by user."; SCRIPT_COMPLETED=1; exit 1; }
+echo ""
+
+if ! : > "$LOG_FILE"; then
+    err_msg "cannot write $LOG_FILE"; SCRIPT_COMPLETED=1; exit 1
+fi
+LOG_READY=1
+echo "=== Clone started at $(date) ===" >> "$LOG_FILE"
+if (( ${#PRELOG_WARNINGS[@]} > 0 )); then
+    for prelog_warning in "${PRELOG_WARNINGS[@]}"; do
+        log_plain "[!] $prelog_warning"
+    done
+    PRELOG_WARNINGS=()
+fi
+log_plain "Source: $SRC_DISK ($HUMAN_SRC)"
+log_plain "Dest:   $DEST ($HUMAN_DST)"
+
+PRUNE_PATHS=(
+    './proc' './sys' './dev' './run' './tmp' './mnt' './media' './lost+found'
+    './var/cache/pacman/pkg' './var/lib/pacman/sync' './var/log/journal' './var/tmp'
+    './home/*/thinclient_drives' './home/*/.cache' './home/*/.local/share/Trash'
+    './home/*/.config/google-chrome/*/Cache' './home/*/.config/google-chrome/*/Code Cache'
+    './home/*/.config/google-chrome/*/GPUCache' './home/*/.config/google-chrome/*/Service Worker'
+    './home/*/.config/chromium/*/Cache' './home/*/.config/chromium/*/Code Cache'
+    './home/*/.config/chromium/*/GPUCache' './home/*/.config/chromium/*/Service Worker'
+    './home/*/.mozilla/firefox/*/cache2'
+)
+
+ok_msg "Checking destination mount points..."
+UNMOUNT_FAILED=0
+while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    if umount "$mp" >> "$LOG_FILE" 2>&1; then
+        ok_msg "Unmounted $mp"
+    else
+        UNMOUNT_FAILED=1
+        err_msg "Could not unmount $mp"
+    fi
+done < <(split_mountpoints)
+if [ "$UNMOUNT_FAILED" -eq 1 ]; then
+    err_msg "Could not unmount all destination partitions"
+    SCRIPT_COMPLETED=1; exit 1
+fi
+ok_msg "Destination mount check complete"
+
+PHASE_START=$SECONDS
+ok_msg "Wiping existing filesystem signatures from $DEST..."
+if ! wipefs -a "$DEST" >> "$LOG_FILE" 2>&1; then
+    err_msg "Failed to wipe $DEST (is it in use?)"
+    SCRIPT_COMPLETED=1; exit 1
+fi
+ok_msg "Signatures wiped in $(fmt_duration $((SECONDS - PHASE_START)))"
+
+step_msg 1 6 "Copying partition table from $SRC_DISK"
+PHASE_START=$SECONDS
+if ! {
+    sfdisk -d "$SRC_DISK" |
+        sed -E "s/size=[ ]*[0-9]+, type=83/size=+, type=83/" |
+        sfdisk --force "$DEST"
+} >> "$LOG_FILE" 2>&1; then
+    err_msg "sfdisk failed, check $LOG_FILE"
+    SCRIPT_COMPLETED=1; exit 1
+fi
+partprobe "$DEST" >> "$LOG_FILE" 2>&1 || true
+udevadm settle --timeout=10 2>/dev/null || sleep 2
+ok_msg "Partition table written in $(fmt_duration $((SECONDS - PHASE_START)))"
+
+DEST_BOOT=$(dest_part_for "$BOOT_NUM")
+DEST_ROOT=$(dest_part_for "$ROOT_NUM")
+ok_msg "Source partitions: boot=${SRC_BOOT_PART:-unknown} ($BOOT_NUM), root=$SRC_PART ($ROOT_NUM)"
+ok_msg "Destination partitions: $DEST_BOOT (boot), $DEST_ROOT (root)"
+
+step_msg 2 6 "Expanding root partition to fill $DEST"
+PHASE_START=$SECONDS
+RESIZE_RC=0
+parted -s "$DEST" resizepart "$ROOT_NUM" 100% >> "$LOG_FILE" 2>&1 || RESIZE_RC=1
+partprobe "$DEST" >> "$LOG_FILE" 2>&1 || true
+udevadm settle --timeout=10 2>/dev/null || sleep 1
+if [ "$RESIZE_RC" -eq 0 ]; then
+    ok_msg "Root partition expanded in $(fmt_duration $((SECONDS - PHASE_START)))"
+else
+    warn_msg "Could not expand root partition; continuing with the copied layout"
+fi
+
+step_msg 3 6 "Enumerating source files (pruning ephemeral paths)"
+LIST=$(mktemp /run/clone-list.XXXXXX) || { err_msg "Cannot create temporary file"; SCRIPT_COMPLETED=1; exit 1; }
+PATHS=$(mktemp /run/clone-paths.XXXXXX) || { err_msg "Cannot create temporary file"; SCRIPT_COMPLETED=1; exit 1; }
+FIND_ERR=$(mktemp /run/clone-find-err.XXXXXX) || { err_msg "Cannot create temporary file"; SCRIPT_COMPLETED=1; exit 1; }
+FIND_ARGS=()
+for p in "${PRUNE_PATHS[@]}"; do FIND_ARGS+=(-path "$p" -prune -o); done
+(
+    cd /
+    find . -xdev -mindepth 1 "${FIND_ARGS[@]}" \
+        -printf '%s|%P\0'
+) > "$LIST" 2> "$FIND_ERR"
+FIND_RC=$?
+if [ -s "$FIND_ERR" ]; then
+    cat "$FIND_ERR" >> "$LOG_FILE"
+fi
+rm -f -- "$FIND_ERR"
+FIND_ERR=""
+if [ "$FIND_RC" -ne 0 ]; then
+    err_msg "File enumeration failed, check $LOG_FILE"
+    SCRIPT_COMPLETED=1; exit 1
+fi
+
+read -r FILE_COUNT TOTAL_BYTES < <(
+    awk -v RS='\0' -F'|' '{s+=$1; n++} END {print n+0, s+0}' "$LIST"
+)
+if [ "$TOTAL_BYTES" -eq 0 ]; then TOTAL_BYTES=1; fi
+HUMAN_TOTAL=$(human_bytes "$TOTAL_BYTES")
+
+awk -v RS='\0' '
+    { sub(/^[^|]*\|/, "") }
+    { printf "%s%c", $0, 0 }
+' "$LIST" > "$PATHS"
+if [ ! -s "$PATHS" ]; then
+    err_msg "Failed to build file list"; SCRIPT_COMPLETED=1; exit 1
+fi
+ok_msg "Found $FILE_COUNT items totaling $HUMAN_TOTAL"
+
+EXCLUDE_ARGS=()
+for p in "${PRUNE_PATHS[@]}"; do EXCLUDE_ARGS+=("--exclude=${p#.}"); done
+
+step_msg 4 6 "Formatting $DEST_BOOT (vfat) and $DEST_ROOT (ext4)"
+PHASE_START=$SECONDS
+if ! mkfs.vfat -F 32 "$DEST_BOOT" >> "$LOG_FILE" 2>&1; then
+    err_msg "mkfs.vfat failed, check $LOG_FILE"; SCRIPT_COMPLETED=1; exit 1
+fi
+if ! mkfs.ext4 -F "$DEST_ROOT" >> "$LOG_FILE" 2>&1; then
+    err_msg "mkfs.ext4 failed, check $LOG_FILE"; SCRIPT_COMPLETED=1; exit 1
+fi
+
+mkdir -p /mnt/clone
+if ! mount "$DEST_ROOT" /mnt/clone >> "$LOG_FILE" 2>&1; then
+    err_msg "Mount root failed, check $LOG_FILE"; SCRIPT_COMPLETED=1; exit 1
+fi
+STATE_ROOT_MOUNTED=1
+mkdir -p /mnt/clone/boot
+if ! mount "$DEST_BOOT" /mnt/clone/boot >> "$LOG_FILE" 2>&1; then
+    err_msg "Mount boot failed, check $LOG_FILE"; SCRIPT_COMPLETED=1; exit 1
+fi
+STATE_BOOT_MOUNTED=1
+ok_msg "Filesystems formatted and mounted in $(fmt_duration $((SECONDS - PHASE_START)))"
+
+step_msg 5 6 "Bulk copy (source stays usable)"
+printf '      %sTotal:%s %s%s%s across %s%s%s items\n' \
+    "$C_LABEL" "$OUT_RESET" "$OUT_BOLD" "$HUMAN_TOTAL" "$OUT_RESET" "$OUT_BOLD" "$FILE_COUNT" "$OUT_RESET"
+
+# rsync suppresses --progress when stderr is not a TTY (e.g. over ssh without
+# -t, or when logging), so track its per-file %l records instead of guessing
+# from free-space deltas.  Records appear in LOG_FILE as "<itemcode>|<size>|<path>".
+read_progress() {
+    local record
+    IFS= read -r -d '' record < <(
+        awk -F'|' '
+            /^>[^|]*\|[0-9]+\|/ {
+                s += $2
+                n++
+                f = $0
+                sub(/^[^|]*\|[0-9]+\|/, "", f)
+                while (match(f, /\\#[0-9][0-9][0-9]/)) {
+                    oct = substr(f, RSTART + 2, 3)
+                    code = (substr(oct, 1, 1) * 64) + \
+                           (substr(oct, 2, 1) * 8) + substr(oct, 3, 1)
+                    f = substr(f, 1, RSTART - 1) sprintf("%c", code) \
+                        substr(f, RSTART + RLENGTH)
+                }
+                gsub(/[\r\n\t\f\v]/, " ", f)
+                last = f
+            }
+            END { printf "%d %d %s\0", s+0, n+0, last }
+        ' "$LOG_FILE" 2>/dev/null
+    ) || record="0 0 "
+    PROGRESS_BYTES=${record%% *}
+    record=${record#* }
+    PROGRESS_FILES=${record%% *}
+    CURRENT_FILE=${record#* }
+    PROGRESS_PCT=0
+    [ "$TOTAL_BYTES" -gt 0 ] && PROGRESS_PCT=$(( PROGRESS_BYTES * 100 / TOTAL_BYTES ))
+    (( PROGRESS_PCT > 100 )) && PROGRESS_PCT=100
+}
+
+LAST_PROGRESS_KEY=""
+print_progress() {
+    local final=$1 elapsed rate remaining eta human_copied human_rate file_max current_file key
+    read_progress
+    elapsed=$(( SECONDS - COPY_START ))
+    [ "$elapsed" -lt 1 ] && elapsed=1
+    rate=$(( PROGRESS_BYTES / elapsed ))
+    [ "$rate" -eq 0 ] && rate=1
+    remaining=$(( TOTAL_BYTES - PROGRESS_BYTES ))
+    [ "$remaining" -lt 0 ] && remaining=0
+    eta=$(( remaining / rate ))
+    human_copied=$(human_bytes "$PROGRESS_BYTES")
+    human_rate=$(human_bytes "$rate")
+    PROGRESS_COLS=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
+    [[ "$PROGRESS_COLS" =~ ^[0-9]+$ ]] || PROGRESS_COLS=80
+    file_max=$(( PROGRESS_COLS - 72 ))
+    (( file_max < 12 )) && file_max=12
+    (( file_max > 48 )) && file_max=48
+    current_file=$(fit_text "$CURRENT_FILE" "$file_max")
+    key="$PROGRESS_PCT|$PROGRESS_BYTES|$PROGRESS_FILES|$current_file"
+    if [ "$final" = "1" ] && [ -z "$CLR_EOL" ] && [ "$key" = "$LAST_PROGRESS_KEY" ]; then
+        return 0
+    fi
+    LAST_PROGRESS_KEY=$key
+
+    if [ -n "$CLR_EOL" ]; then
+        printf '\r      -> %s%3d%%%s  %s%s/%s%s  %s%d items%s  %s%s/s%s  ETA %s  %s%s%s%s' \
+            "$C_LABEL" "$PROGRESS_PCT" "$OUT_RESET" \
+            "$OUT_BOLD" "$human_copied" "$HUMAN_TOTAL" "$OUT_RESET" \
+            "$OUT_GREY" "$PROGRESS_FILES" "$OUT_RESET" \
+            "$OUT_CYAN" "$human_rate" "$OUT_RESET" "$(fmt_duration "$eta")" \
+            "$OUT_YELLOW" "$current_file" "$OUT_RESET" "$CLR_EOL"
+        [ "$final" = "1" ] && printf '\n'
+    else
+        printf '      -> %3d%%  %s/%s  %d items  %s/s  ETA %s  %s\n' \
+            "$PROGRESS_PCT" "$human_copied" "$HUMAN_TOTAL" "$PROGRESS_FILES" \
+            "$human_rate" "$(fmt_duration "$eta")" "$current_file"
+    fi
+}
+
+COPY_START=$SECONDS
+rsync -aAXH --numeric-ids --out-format='%i|%l|%n' \
+      --from0 --files-from="$PATHS" "${EXCLUDE_ARGS[@]}" \
+      / /mnt/clone/ >> "$LOG_FILE" 2>&1 &
+RSYNC_PID=$!
+
+while kill -0 "$RSYNC_PID" 2>/dev/null; do
+    if [ -n "$CLR_EOL" ]; then
+        print_progress 0
+        sleep 1
+    else
+        sleep 10
+        print_progress 0
+    fi
+done
+
+wait "$RSYNC_PID"
+RC_ROOT=$?
+print_progress 1
+COPY_SECONDS=$(( SECONDS - COPY_START ))
+ok_msg "Bulk copy finished in $(fmt_duration "$COPY_SECONDS")"
+
+BOOT_RC=0
+BOOT_START=$SECONDS
+rsync -aAXH --numeric-ids /boot/ /mnt/clone/boot/ >> "$LOG_FILE" 2>&1 || BOOT_RC=$?
+sync
+if [ "$BOOT_RC" -eq 0 ]; then
+    ok_msg "Boot partition synced in $(fmt_duration $((SECONDS - BOOT_START)))"
+else
+    warn_msg "Boot partition sync reported errors (rsync code: $BOOT_RC)"
+fi
+
+step_msg 6 6 "Rewriting fstab and cmdline.txt with new UUIDs"
+BOOT_UUID=$(blkid -s UUID -o value "$DEST_BOOT" 2>/dev/null)
+ROOT_UUID=$(blkid -s UUID -o value "$DEST_ROOT" 2>/dev/null)
+if [ -z "$BOOT_UUID" ] || [ -z "$ROOT_UUID" ]; then
+    err_msg "Could not read new filesystem UUIDs"; SCRIPT_COMPLETED=1; exit 1
+fi
+FSTAB_PATH="/mnt/clone/etc/fstab"
+CMDLINE_PATH="/mnt/clone/boot/cmdline.txt"
+
+if [ ! -f "$FSTAB_PATH" ]; then
+    err_msg "Missing $FSTAB_PATH"; SCRIPT_COMPLETED=1; exit 1
+fi
+if ! sed -i -E \
+    "s|^[^#][^[:space:]]+([[:space:]]+/boot[[:space:]]+)|UUID=${BOOT_UUID}\1|" \
+    "$FSTAB_PATH" >> "$LOG_FILE" 2>&1; then
+    err_msg "Failed to rewrite $FSTAB_PATH"; SCRIPT_COMPLETED=1; exit 1
+fi
+if ! sed -i -E \
+    "s|^[^#][^[:space:]]+([[:space:]]+/[[:space:]]+)|UUID=${ROOT_UUID}\1|" \
+    "$FSTAB_PATH" >> "$LOG_FILE" 2>&1; then
+    err_msg "Failed to rewrite $FSTAB_PATH"; SCRIPT_COMPLETED=1; exit 1
+fi
+if [ ! -f "$CMDLINE_PATH" ]; then
+    err_msg "Missing $CMDLINE_PATH"; SCRIPT_COMPLETED=1; exit 1
+fi
+if grep -q "root=" "$CMDLINE_PATH"; then
+    if ! sed -i "s|root=[^ ]*|root=UUID=${ROOT_UUID}|" \
+        "$CMDLINE_PATH" >> "$LOG_FILE" 2>&1; then
+        err_msg "Failed to rewrite $CMDLINE_PATH"; SCRIPT_COMPLETED=1; exit 1
+    fi
+else
+    warn_msg "No root= entry found in $CMDLINE_PATH; leaving it unchanged"
+fi
+ok_msg "Boot configuration rewritten with the new UUIDs"
+
+sync
+if umount /mnt/clone/boot 2>>"$LOG_FILE"; then
+    STATE_BOOT_MOUNTED=0
+    ok_msg "Boot filesystem unmounted cleanly"
+else
+    warn_msg "Boot filesystem did not unmount cleanly"
+fi
+if umount /mnt/clone 2>>"$LOG_FILE"; then
+    STATE_ROOT_MOUNTED=0
+    ok_msg "Root filesystem unmounted cleanly"
+else
+    warn_msg "Root filesystem did not unmount cleanly"
+fi
+
+SCRIPT_COMPLETED=1
+
+RULE_COLS=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
+[[ "$RULE_COLS" =~ ^[0-9]+$ ]] || RULE_COLS=80
+(( RULE_COLS < 20 )) && RULE_COLS=20
+RULE=$(printf '%*s' "$RULE_COLS" '' | tr ' ' '=')
+
+printf '\n' >> "$LOG_FILE"
+printf '\n'
+summary_msg "$RULE" "$OUT_GREY"
+
+if [ "$RC_ROOT" -ne 0 ] && [ "$RC_ROOT" -ne 23 ] && [ "$RC_ROOT" -ne 24 ]; then
+    summary_msg "  CLONE FAILED (Hard Error)" "$C_ERR"
+    summary_msg "  rsync exited with fatal code: $RC_ROOT" "$C_WARN"
+    summary_msg "  Check $LOG_FILE for details." "$C_WARN"
+elif [ "$BOOT_RC" -ne 0 ]; then
+    summary_msg "  CLONE COMPLETE (With Warnings)" "$C_WARN"
+    summary_msg "  The /boot copy reported errors (rsync code: $BOOT_RC)." "$C_WARN"
+    summary_msg "  Check $LOG_FILE for details." "$C_WARN"
+elif [ "$RC_ROOT" -eq 23 ] || [ "$RC_ROOT" -eq 24 ]; then
+    summary_msg "  CLONE COMPLETE (With Warnings)" "$C_WARN"
+    summary_msg "  Some files changed or could not be read during copy." "$C_WARN"
+    summary_msg "  This is normal for live systems." "$C_WARN"
+    summary_msg "  Check $LOG_FILE for the list of skipped files." "$C_WARN"
+elif [ "$HAD_WARNINGS" -eq 1 ]; then
+    summary_msg "  CLONE COMPLETE (With Warnings)" "$C_WARN"
+    summary_msg "  One or more non-fatal warnings were reported during the clone." "$C_WARN"
+    summary_msg "  Check the output above and $LOG_FILE for details." "$C_WARN"
+else
+    summary_msg "  CLONE COMPLETE (Success)" "$C_OK"
+fi
+
+printf '\n' >> "$LOG_FILE"
+printf '\n'
+summary_msg "  Boot UUID:    $BOOT_UUID" "$OUT_CYAN"
+summary_msg "  Root UUID:    $ROOT_UUID" "$OUT_CYAN"
+summary_msg "  Total time:   $(fmt_duration "$SECONDS")" "$OUT_GREY"
+summary_msg "  Log file:     $LOG_FILE" "$OUT_GREY"
+summary_msg "$RULE" "$OUT_GREY"
+printf '  %sPress Enter to exit.%s\n' "$C_LABEL" "$OUT_RESET"
+read -r || true
