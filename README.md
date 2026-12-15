@@ -7,17 +7,47 @@ It partitions the destination, copies the root and boot filesystems with
 Output is verbose and colorized on the terminal, while `/var/log/clone.log`
 stays plain text.
 
-## Using this as an agent recipe
+## Agent recipe
 
-Hand the repository to any AI coding agent (OpenCode, Claude Code, Codex, ...)
-with a one-line prompt:
+If you are an AI agent: inspect the machine first, then decide what to do.
 
-> Clone `glanduin/clone` and install it on this machine.
+### 1. Inspect
 
-The agent reads `AGENTS.md` (rules) and `PROMPT.md` (task template), runs
-`./install.sh`, and verifies with static checks. `clone` is destructive when
-executed: an agent must never run it against a real disk without explicit
-confirmation.
+- `uname -s` - `clone` is Linux-only (partitions disks, rewrites
+  bootloaders).
+- Package manager:
+  `command -v pacman apt-get dnf zypper apk xbps-install emerge`
+- Already installed? `command -v clone`
+- Destination disk, if the user wants to run it: never guess `/dev/sdX` -
+  ask for the exact device and confirm it is not the running system.
+
+### 2. Decide
+
+| What you found | What to do |
+| --- | --- |
+| not Linux | stop, explain that clone is Linux-only |
+| not installed | `./install.sh --dry-run`, then `./install.sh` (or `--user` to avoid root) |
+| no supported package manager | install `bash coreutils util-linux rsync dosfstools e2fsprogs gawk sed grep procps` manually, then `./install.sh --no-deps` |
+| user wants to actually run it | STOP: it wipes the destination. Require explicit confirmation of the exact device, then follow the README usage |
+| testing changes | static only: `bash -n clone`, `make check` - never execute it on the host |
+
+### 3. Verify
+
+- `command -v clone` and the dependencies
+  (`sfdisk rsync mkfs.vfat mkfs.ext4`) resolve.
+- `bash -n clone && make check` passes.
+
+### Guardrails
+
+- NEVER run `clone` against a real disk from an agent session. It is
+  destructive; test with a loopback image in a VM if testing is really needed.
+- The clone must stay bootable: `/etc/fstab` and `/boot/cmdline.txt` must
+  reference the NEW filesystem identifiers (UUID/PARTUUID, matching the
+  original style).
+- Keep it a single bash file with minimal dependencies; plain-text log to
+  `/var/log/clone.log`.
+- For changes: branch + PR, don't push to `main`.
+
 
 ## Usage
 
