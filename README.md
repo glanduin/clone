@@ -16,8 +16,24 @@ sudo clone /dev/sdX
 Requires `sudo`, `sfdisk`, `rsync`, and a destination disk at least as large
 as the used space on the source.
 
-## Install
+## Install (any Linux distribution)
+
+The installer detects your distribution's package manager, installs the
+runtime dependencies from that distribution's own repositories, and installs
+`clone`:
 
 ```sh
-sudo install -m 755 -o root -g root clone /usr/local/bin/clone
+./install.sh            # system-wide to /usr/local (uses sudo if needed)
+./install.sh --user     # to ~/.local/bin, no root
+./install.sh --dry-run  # show what would happen
 ```
+
+Or with make:
+
+```sh
+make install         # PREFIX=/usr/local by default
+make install-user    # no root
+make deps            # dependencies only
+```
+
+`clone` is Linux-only: it repartitions block devices and rewrites bootloaders.
