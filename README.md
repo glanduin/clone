@@ -7,6 +7,18 @@ It partitions the destination, copies the root and boot filesystems with
 Output is verbose and colorized on the terminal, while `/var/log/clone.log`
 stays plain text.
 
+## Using this as an agent recipe
+
+Hand the repository to any AI coding agent (OpenCode, Claude Code, Codex, ...)
+with a one-line prompt:
+
+> Clone `glanduin/clone` and install it on this machine.
+
+The agent reads `AGENTS.md` (rules) and `PROMPT.md` (task template), runs
+`./install.sh`, and verifies with static checks. `clone` is destructive when
+executed: an agent must never run it against a real disk without explicit
+confirmation.
+
 ## Usage
 
 ```sh
